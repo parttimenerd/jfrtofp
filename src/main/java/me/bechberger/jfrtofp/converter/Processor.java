@@ -139,13 +139,25 @@ public final class Processor {
     private final HashMap<String, MarkerSchemas.JFREventTypeInfo> eventTypeInfoMap = new HashMap<>();
 
     public Processor(ConverterConfig config, JFRMetadata meta) {
+        this(config, meta, null, null);
+    }
+
+    /**
+     * A processor for one process of a multi-process profile (see {@link #writeProfile(JsonWriter, List)}).
+     *
+     * @param shareWith   the processor of an earlier process of the same profile, whose shared tables (strings,
+     *                    frames, stacks) and marker schemas this one appends to; null for the first or only process
+     * @param processName the process' name shown in the profiler (e.g. a pod name); null: "Parent Process"
+     */
+    public Processor(ConverterConfig config, JFRMetadata meta, Processor shareWith, String processName) {
         this.config = config;
         this.meta = meta;
         this.basicInfo = basicInfoFromMetadata(meta);
+        if (processName != null) this.basicInfo.processName = processName;
         this.endMsAcc = meta.startMs;
         // Eagerly create tables; we no longer need a separate first pass.
-        this.tables = new Tables(config, meta.startMs, config.sourceUrl);
-        this.markerSchemas = new MarkerSchemas.Processor(config);
+        this.tables = shareWith != null ? shareWith.tables : new Tables(config, meta.startMs, config.sourceUrl);
+        this.markerSchemas = shareWith != null ? shareWith.markerSchemas : new MarkerSchemas.Processor(config);
         this.parentProcessor = new ThreadProcessor(
             true, -1, tables, markerSchemas, basicInfo, config);
     }
@@ -234,7 +246,16 @@ public final class Processor {
     // ── Final assembly ───────────────────────────────────────────────────────
 
     public void writeProfile(JsonWriter w) {
-        // Finalize basic info now that all events have been seen.
+        writeProfile(w, List.of(this));
+    }
+
+    // Set by finish(): the threads to write (ranked) and the initial visibility within this process.
+    private ArrayList<ThreadInfo> validInfos;
+    private int initialVisibleThreadsLength;
+    private int initialSelectedCount;
+
+    /** Finalizes basic info and ranks the threads, now that all events have been seen. */
+    private void finish() {
         basicInfo.mainThreadId = mainThreadId;
         basicInfo.endMs = endMsAcc;
         basicInfo.intervalMs = estimateInterval(startTimesPerThread);
@@ -244,7 +265,7 @@ public final class Processor {
         }
 
         // Filter and rank threads
-        ArrayList<ThreadInfo> validInfos = new ArrayList<>();
+        validInfos = new ArrayList<>();
         for (ThreadInfo info : threadInfoMap.values()) {
             if (isValidThread(info)) validInfos.add(info);
         }
@@ -254,39 +275,100 @@ public final class Processor {
         for (ThreadInfo info : validInfos) {
             if (!info.isSystemThread) nonSystemCount++;
         }
-        int initialVisibleThreadsLength = Math.min(nonSystemCount, config.initialVisibleThreads + 1);
-        int initialSelectedCount = Math.min(initialVisibleThreadsLength - 1, config.initialSelectedThreads);
-        if (initialSelectedCount < 0) initialSelectedCount = 0;
+        initialVisibleThreadsLength = Math.min(nonSystemCount, config.initialVisibleThreads + 1);
+        initialSelectedCount = Math.max(0, Math.min(initialVisibleThreadsLength - 1, config.initialSelectedThreads));
+    }
 
-        // Profile object
-        w.beginObject();
-
-        // meta
-        w.key("meta"); writeMeta(w, initialVisibleThreadsLength, initialSelectedCount);
-        // libs
-        w.key("libs").beginArray().endArray();
-        // shared
-        w.key("shared"); tables.writeSharedData(w);
-        // counters
-        if (!cpuLoadSamples.isEmpty() || !usedHeapSamples.isEmpty()) {
-            w.key("counters").beginArray();
-            if (!cpuLoadSamples.isEmpty()) writeProcessCPUCounter(w);
-            if (!usedHeapSamples.isEmpty()) writeUsedHeapCounter(w);
-            w.endArray();
+    /** Number of threads {@link #writeThreads} writes (the process' main thread first). */
+    private int threadCount() {
+        int n = 1;
+        for (ThreadInfo info : validInfos) {
+            if (threadProcessors.get(info.id) != null) n++;
         }
-        // threads: parent first, then ranked
-        w.key("threads").beginArray();
+        return n;
+    }
+
+    private void writeThreads(JsonWriter w) {
         parentProcessor.writeThread(w);
         for (ThreadInfo info : validInfos) {
             ThreadProcessor proc = threadProcessors.get(info.id);
             if (proc != null) proc.writeThread(w);
         }
+    }
+
+    /**
+     * Writes one profile with one process per processor, all on the common time base of the JFR files (epoch
+     * milliseconds), so recordings of different JVMs over the same time range line up. The processors after the first
+     * must have been created with {@code shareWith} set to the first one. Processes with the same pid (e.g. pid 1 in
+     * containers) get distinct pids, as the profiler groups threads into processes by pid.
+     */
+    public static void writeProfile(JsonWriter w, List<Processor> procs) {
+        if (procs.isEmpty()) throw new IllegalArgumentException("no processes");
+        Processor first = procs.get(0);
+        HashSet<String> pids = new HashSet<>();
+        double startMs = Double.MAX_VALUE;
+        double endMs = -Double.MAX_VALUE;
+        double intervalMs = Double.MAX_VALUE;
+        for (int i = 0; i < procs.size(); i++) {
+            Processor p = procs.get(i);
+            if (p.tables != first.tables) {
+                throw new IllegalArgumentException("process " + i + " does not share the tables of the first");
+            }
+            p.finish();
+            String pid = p.basicInfo.pid >= 0 ? String.valueOf(p.basicInfo.pid) : String.valueOf(-(i + 1));
+            if (!pids.add(pid)) {
+                pid = pid + "-" + (i + 1);
+                pids.add(pid);
+            }
+            p.basicInfo.pidString = pid;
+            startMs = Math.min(startMs, p.basicInfo.startMs);
+            endMs = Math.max(endMs, p.basicInfo.endMs);
+            intervalMs = Math.min(intervalMs, p.basicInfo.intervalMs);
+        }
+
+        // Thread indexes: each process' threads follow the previous process' threads, its main thread first.
+        int[] offsets = new int[procs.size()];
+        ArrayList<Integer> visible = new ArrayList<>();
+        ArrayList<Integer> selected = new ArrayList<>();
+        int offset = 0;
+        for (int i = 0; i < procs.size(); i++) {
+            Processor p = procs.get(i);
+            offsets[i] = offset;
+            for (int t = 0; t < p.initialVisibleThreadsLength; t++) visible.add(offset + t);
+            if (i == 0) {  // a selection spanning processes would merge their call trees, so select in the first only
+                if (first.config.selectProcessTrackInitially) selected.add(0);
+                for (int t = 0; t < p.initialSelectedCount; t++) selected.add(t + 1);
+            }
+            offset += p.threadCount();
+        }
+
+        w.beginObject();
+        w.key("meta"); first.writeMeta(w, startMs, endMs, intervalMs, visible, selected, procs);
+        w.key("libs").beginArray().endArray();
+        w.key("shared"); first.tables.writeSharedData(w);
+        boolean anyCounters = false;
+        for (Processor p : procs) {
+            anyCounters |= !p.cpuLoadSamples.isEmpty() || !p.usedHeapSamples.isEmpty();
+        }
+        if (anyCounters) {
+            w.key("counters").beginArray();
+            for (int i = 0; i < procs.size(); i++) {
+                Processor p = procs.get(i);
+                if (!p.cpuLoadSamples.isEmpty()) p.writeProcessCPUCounter(w, offsets[i]);
+                if (!p.usedHeapSamples.isEmpty()) p.writeUsedHeapCounter(w, offsets[i]);
+            }
+            w.endArray();
+        }
+        // threads: per process its main thread first, then ranked
+        w.key("threads").beginArray();
+        for (Processor p : procs) p.writeThreads(w);
         w.endArray();
 
         w.endObject();
     }
 
-    private void writeMeta(JsonWriter w, int initialVisibleLen, int initialSelectedCount) {
+    private void writeMeta(JsonWriter w, double startMs, double endMs, double intervalMs,
+                           List<Integer> initialVisible, List<Integer> initialSelected, List<Processor> procs) {
         String osVersion = meta.osVersion != null ? meta.osVersion : "";
         String platform = "X11";
         if (osVersion.contains("Android")) platform = "Android";
@@ -296,11 +378,20 @@ public final class Processor {
         String oscpu = deriveOsCpu(osVersion, meta.cpuModel);
 
         w.beginObject();
-        w.keyDouble("interval", basicInfo.intervalMs);
-        w.keyDouble("startTime", basicInfo.startMs);
-        w.keyDouble("endTime", basicInfo.endMs);
+        w.keyDouble("interval", intervalMs);
+        w.keyDouble("startTime", startMs);
+        w.keyDouble("endTime", endMs);
         w.key("categories"); Categories.writeCategoryList(w);
-        w.keyString("product", meta.javaArgs != null ? deriveProductName(meta.javaArgs) : "JVM Application");
+        if (procs.size() == 1) {
+            w.keyString("product", meta.javaArgs != null ? deriveProductName(meta.javaArgs) : "JVM Application");
+        } else {
+            StringBuilder product = new StringBuilder();
+            for (Processor p : procs) {
+                if (product.length() > 0) product.append(" + ");
+                product.append(p.basicInfo.processName);
+            }
+            w.keyString("product", product.toString());
+        }
         w.keyInt("stackwalk", 0);
         if (meta.jvmVersion != null) w.keyString("misc", "JVM Version " + meta.jvmVersion);
         if (oscpu != null) w.keyString("oscpu", oscpu);
@@ -320,14 +411,18 @@ public final class Processor {
         w.keyString("eventDelay", "ms");
         w.keyString("threadCPUDelta", "µs");
         w.endObject();
-        w.keyString("importedFrom", meta.sourcePath != null ? meta.sourcePath : "JFR profile");
+        StringBuilder importedFrom = new StringBuilder();
+        for (Processor p : procs) {
+            if (importedFrom.length() > 0) importedFrom.append(", ");
+            importedFrom.append(p.meta.sourcePath != null ? p.meta.sourcePath : "JFR profile");
+        }
+        w.keyString("importedFrom", importedFrom.toString());
         w.key("extra").beginArray().endArray();
         w.key("initialVisibleThreads").beginArray();
-        for (int i = 0; i < initialVisibleLen; i++) w.value(i);
+        for (int i : initialVisible) w.value(i);
         w.endArray();
         w.key("initialSelectedThreads").beginArray();
-        if (config.selectProcessTrackInitially) w.value(0);
-        for (int i = 0; i < initialSelectedCount; i++) w.value(i + 1);
+        for (int i : initialSelected) w.value(i);
         w.endArray();
         w.keyBoolean("keepProfileThreadOrder", true);
         w.keyInt("processType", 0);
@@ -341,15 +436,15 @@ public final class Processor {
         w.endObject();
     }
 
-    private void writeProcessCPUCounter(JsonWriter w) {
+    private void writeProcessCPUCounter(JsonWriter w, int mainThreadIndex) {
         cpuLoadSamples.sort(Comparator.comparingDouble(s -> s.timeMs));
         int n = cpuLoadSamples.size();
         w.beginObject();
         w.keyString("name", "processCPU");
         w.keyString("category", "CPU");
         w.keyString("description", "Process CPU utilization");
-        w.keyString("pid", String.valueOf(basicInfo.pid));
-        w.keyInt("mainThreadIndex", 0);
+        w.keyString("pid", basicInfo.pidString);
+        w.keyInt("mainThreadIndex", mainThreadIndex);
         w.key("samples").beginObject();
         w.key("time").beginArray();
         for (CPULoadSample s : cpuLoadSamples) w.value(s.timeMs);
@@ -369,7 +464,7 @@ public final class Processor {
         w.endObject();
     }
 
-    private void writeUsedHeapCounter(JsonWriter w) {
+    private void writeUsedHeapCounter(JsonWriter w, int mainThreadIndex) {
         usedHeapSamples.sort(Comparator.comparingDouble(s -> s.timeMs));
         int n = usedHeapSamples.size();
         double[] deltas = new double[n];
@@ -381,8 +476,8 @@ public final class Processor {
         w.keyString("name", "usedHeap");
         w.keyString("category", "Memory");
         w.keyString("description", "Used heap");
-        w.keyString("pid", String.valueOf(basicInfo.pid));
-        w.keyInt("mainThreadIndex", 0);
+        w.keyString("pid", basicInfo.pidString);
+        w.keyInt("mainThreadIndex", mainThreadIndex);
         w.key("samples").beginObject();
         w.key("time").beginArray();
         for (MemorySample s : usedHeapSamples) w.value(s.timeMs);
@@ -424,6 +519,7 @@ public final class Processor {
         b.endMs = meta.endMs;
         b.intervalMs = 1.0;
         b.pid = meta.pid;
+        b.pidString = String.valueOf(meta.pid);
         b.hwThreads = meta.cpuHwThreads != null ? meta.cpuHwThreads : 1;
         return b;
     }
@@ -575,6 +671,8 @@ public final class Processor {
         double endMs;
         double intervalMs;
         long pid;
+        String pidString;                        // the pid in the profile, unique among its processes
+        String processName = "Parent Process";
         int hwThreads;
     }
 
@@ -720,7 +818,7 @@ public final class Processor {
             return "<unknown>";
         }
 
-        String pid() { return String.valueOf(basicInfo.pid); }
+        String pid() { return basicInfo.pidString; }
         long tid() { return isParentThread ? 0 : threadId; }
         String processType() { return isParentThread ? "tab" : "default"; }
 
@@ -768,7 +866,7 @@ public final class Processor {
             w.endArray();
             w.keyString("name", threadName);
             w.keyBoolean("isMainThread", "GeckoMain".equals(threadName));
-            w.keyString("processName", "Parent Process");
+            w.keyString("processName", basicInfo.processName);
             w.keyString("pid", pid());
             w.keyLong("tid", tid());
             w.key("samples"); samplesTable.writeTo(w, this::getCpuLoad);

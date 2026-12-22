@@ -21,6 +21,20 @@ public final class CJFRConvert {
 
     public static void convert(Path path, ConverterConfig config, OutputStream out)
             throws Exception {
+        Processor proc = process(path, config, null, null);
+        JsonWriter w = new JsonWriter(1 << 20);
+        proc.writeProfile(w);
+        out.write(w.toJson().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Reads the file into a processor for one process of a profile.
+     *
+     * @param shareWith   see {@link Processor#Processor(ConverterConfig, Processor.JFRMetadata, Processor, String)}
+     * @param processName the process' name in the profile, null: the default
+     */
+    static Processor process(Path path, ConverterConfig config, Processor shareWith, String processName)
+            throws Exception {
 
         // ── Pass 1: collect metadata ────────────────────────────────────────
         String[] jvmVersion   = {null};
@@ -98,7 +112,7 @@ public final class CJFRConvert {
                 cpuCores[0]     != 0 ? cpuCores[0]     : null,
                 cpuHwThreads[0] != 0 ? cpuHwThreads[0] : null,
                 osVersion[0], pid[0], path.toString());
-        Processor proc = new Processor(config, meta);
+        Processor proc = new Processor(config, meta, shareWith, processName);
 
         for (Map.Entry<String, CJFREventType> e : seenTypes.entrySet()) {
             proc.registerEventTypeInfo(buildEventTypeInfo(e.getValue()));
@@ -128,9 +142,7 @@ public final class CJFRConvert {
             }
         }
 
-        JsonWriter w = new JsonWriter(1 << 20);
-        proc.writeProfile(w);
-        out.write(w.toJson().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return proc;
     }
 
     // ── Event type info ───────────────────────────────────────────────────────

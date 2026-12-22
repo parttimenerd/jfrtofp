@@ -56,6 +56,22 @@ and simply pass the JFR file as its first argument:
 This will produce a `samples/small_profile.json.gz` file, you can customize the output file
 by passing the `--output <file>` option.
 
+### Several JVMs in one profile
+
+Pass several JFR files to get one profile with one process per file, e.g. two services
+recorded over the same time range, shown side by side on a common timeline
+(the recordings' absolute timestamps are kept):
+
+```sh
+  java -jar jfrtofp-all.jar orders.jfr inventory.jfr \
+       --process-name orders --process-name inventory -o orders-inventory.json.gz
+```
+
+Each process is named after its `--process-name` (in file order, default: the file name)
+and keeps the pid of its recording; recordings with the same pid (e.g. pid 1 in containers)
+get distinct pids. As a library: `JFRConverter.convertProcesses(List<ProcessInput>, config, out)`
+or `JFRConverter.convertPaths(List<Path>, List<String> names, out)`.
+
 There is the possibility to produce [Speedscope](https://www.speedscope.app/) files as well, by passing the "--mode speedscope" option:
 
 ```sh

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## [0.0.16]
+
+- Feat: several JFR/CJFR files become one profile with one process per file (CLI: several
+  files plus `--process-name`; API: `JFRConverter.convertProcesses`/`convertPaths`), on the
+  recordings' common (absolute) time base, with distinct pids per process
+
 ## [0.0.13]
 
 - Fix: interval estimation now uses modal-bucket detection (5 ms histogram) per thread,
